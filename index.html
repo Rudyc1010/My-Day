@@ -195,6 +195,22 @@
   .dayswitch button.on { background:var(--accent-soft); color:var(--accent); }
   .ydnote { font-size:13px; color:var(--muted); padding:0 4px 10px; }
   .addday.fix { color:var(--accent); }
+  /* pauses */
+  .pause-card { border-left:4px solid var(--amber); }
+  .pause-row { display:flex; align-items:center; justify-content:space-between; gap:10px;
+               padding:9px 0; border-bottom:1px solid var(--line); font-size:14.5px; }
+  .pause-row:last-child { border-bottom:none; }
+  .pause-row .sub { display:block; color:var(--muted); font-size:12.5px; }
+  .pbtn-sm { flex:none; background:var(--card3); color:var(--text); border:none; border-radius:9px;
+             padding:8px 12px; font-size:13.5px; font-weight:600; font-family:inherit; cursor:pointer; }
+  .modal .pause-sec { margin-top:22px; padding-top:14px; border-top:1px solid var(--line); }
+  .modal .pause-sec h4 { font-family:"Archivo",sans-serif; font-weight:700; font-size:16px; }
+  .modal .pause-sec .hint { color:var(--muted); font-size:12.5px; margin-top:2px; }
+  .modal .pause-go { width:100%; margin-top:12px; padding:12px; border:none; border-radius:11px;
+                     background:var(--amber); color:#3d2c00; font-size:15px; font-weight:600;
+                     font-family:inherit; cursor:pointer; }
+  .tag-paused { font-family:"IBM Plex Mono",monospace; font-size:9.5px; font-weight:600; letter-spacing:.07em;
+                padding:2px 6px; border-radius:4px; margin-left:8px; background:#33280F; color:var(--amber); }
 
   /* ---- chrome ---- */
   .fab { position:fixed; bottom:calc(env(safe-area-inset-bottom) + 78px); right:18px;
@@ -302,6 +318,11 @@
   </div>
   <div class="ydnote" id="ydNote" style="display:none">Catching up on yesterday: anything you tap here is saved for yesterday.</div>
 
+  <div class="card pause-card" id="pauseCard" style="display:none">
+    <h2>On pause</h2>
+    <div id="pauseBody"></div>
+  </div>
+
   <div class="card now-card" id="nowCard" style="display:none">
     <h2>Right now</h2>
     <div class="now-line" id="nowLine"></div>
@@ -326,6 +347,11 @@
   <div class="card" id="checkinCard" style="display:none">
     <h2>Evening check-in</h2>
     <div id="checkinBody"></div>
+  </div>
+
+  <div class="card" id="pausedCard" style="display:none">
+    <h2>Paused tasks</h2>
+    <div id="pausedList"></div>
   </div>
 </div>
 
@@ -442,7 +468,17 @@
       <button class="btn-ghost" onclick="closeModal('addModal')">Cancel</button>
       <button class="btn-primary" onclick="saveTask()">Save</button>
     </div>
-    <button class="btn-danger" id="deleteTaskBtn" style="display:none" onclick="delEditing()">Delete this task</button>
+    <div class="pause-sec" id="pauseSec" style="display:none">
+      <h4>Pause this task</h4>
+      <div class="hint">Switches it off for a while. All its history stays, and paused days don't count as missed.</div>
+      <div id="pauseNow"></div>
+      <div class="two">
+        <div><label>First paused day</label><input id="pFrom" type="date"></div>
+        <div><label>First day back (blank = until you resume)</label><input id="pBack" type="date"></div>
+      </div>
+      <button class="pause-go" onclick="pauseEditing()">Pause this task</button>
+    </div>
+    <button class="btn-danger" id="deleteTaskBtn" style="display:none" onclick="delEditing()">Delete this task (and all its history)</button>
   </div>
 </div>
 
@@ -463,6 +499,18 @@
       <button class="btn-primary" onclick="saveSettings()">Save</button>
     </div>
     <button class="btn-danger" onclick="signOut()">Sign out</button>
+    <div class="pause-sec">
+      <h4>Pause everything</h4>
+      <div class="hint">For a trip or time off: nothing is due, no nags, and those days don't count as missed. Every record is kept.</div>
+      <div id="gPauseNow"></div>
+      <div class="two">
+        <div><label>First paused day</label><input id="gFrom" type="date"></div>
+        <div><label>First day back</label><input id="gBack" type="date"></div>
+      </div>
+      <label>Note (optional)</label>
+      <input id="gNote" maxlength="80" placeholder="e.g. Work trip to China">
+      <button class="pause-go" onclick="pauseEverything()">Pause everything</button>
+    </div>
     <h3 style="margin-top:26px">Manage tasks</h3>
     <div id="manageList" class="muted">Loading…</div>
   </div>
@@ -487,6 +535,7 @@ const fmtTime = t => {
 };
 
 let tasks = [], comps = [], notes = [], items = [];
+let pauses = [];   // pause rows: one task (task_id) or everything (task_id null), start_day..end_day
 let wtasks = [];   // every workout task, retired ones included (for the monthly tally)
 let authed = false;
 
@@ -589,7 +638,7 @@ async function load() {
       api('notes?order=created_at.desc&limit=200'),
       api('list_items?order=created_at.asc')
     ]);
-    [wtasks, voices] = await Promise.all([loadWorkoutTasks(), loadVoices()]);
+    [wtasks, voices, pauses] = await Promise.all([loadWorkoutTasks(), loadVoices(), loadPauses()]);
     render(); renderWeek(); renderNotes(); renderLists();
     refreshNotes();   // gets private playback links, then redraws the Notes tab
     if (curTab === 'progress') loadProgress();
@@ -621,14 +670,87 @@ function setViewDay(n) {
 const doneToday = id => comps.find(x => x.task_id === id && x.day === viewStr());
 
 function streak(id) {
+  const t = tasks.find(x => x.id === id);
   const days = new Set(comps.filter(x => x.task_id === id && x.value !== 'no').map(x => x.day));
   let n = 0; const d = new Date();
   if (!days.has(todayStr())) d.setDate(d.getDate() - 1); // streak can continue through yesterday
-  for (;;) {
-    const s = d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
-    if (days.has(s)) { n++; d.setDate(d.getDate() - 1); } else break;
+  for (let guard = 0; guard < 400; guard++) {
+    const s = isoOf(d);
+    if (days.has(s)) n++;
+    else if (!(t && pausedOn(t, s))) break;               // paused days don't break a streak
+    d.setDate(d.getDate() - 1);
   }
   return n;
+}
+
+// ======================================================================
+// Pauses: switch a task (or everything) off for a while without deleting it.
+// Deleting a task deletes its history too; a pause keeps every record, and
+// paused days don't show, don't nag, and don't count as missed anywhere.
+// end_day is the LAST paused day (null = until resumed); the form asks for the
+// first day back, which is friendlier for trips.
+// ======================================================================
+async function loadPauses() {
+  // Fails quietly (nothing paused) until update_12_pauses.sql has run.
+  try { return await api('pauses?order=start_day.asc'); } catch (e) { return []; }
+}
+const covers = (p, iso) => p.start_day <= iso && (!p.end_day || iso <= p.end_day);
+const pausedOn = (t, iso) => pauses.some(p => (!p.task_id || p.task_id === t.id) && covers(p, iso));
+const globalPause = iso => pauses.find(p => !p.task_id && covers(p, iso));
+const taskPause = (id, iso) => pauses.find(p => p.task_id === id && covers(p, iso));
+const shiftIso = (iso, n) => { const d = new Date(iso + 'T00:00:00'); d.setDate(d.getDate() + n); return isoOf(d); };
+const fmtIso = iso => new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+// "back Dec 21" / "until you resume"
+const backLabel = p => p.end_day ? 'back ' + fmtIso(shiftIso(p.end_day, 1)) : 'until you resume';
+
+async function addPause(taskId, fromId, backId, noteId) {
+  const from = document.getElementById(fromId).value;
+  const back = document.getElementById(backId).value;
+  const note = noteId ? document.getElementById(noteId).value.trim().slice(0, 80) : '';
+  if (!from) { toast('Pick the first paused day'); return false; }
+  if (back && back <= from) { toast('The first day back has to be after the start'); return false; }
+  try {
+    const rows = await api('pauses', { method: 'POST', body: JSON.stringify({
+      task_id: taskId, start_day: from, end_day: back ? shiftIso(back, -1) : null, note: note || null }) });
+    pauses.push(rows[0]);
+    progCache = null;
+    render(); renderWeek();
+    toast(taskId ? 'Paused — history kept' : 'Everything paused — enjoy the trip');
+    return true;
+  } catch (e) { toast('Pause failed: ' + e.message.slice(0, 80)); return false; }
+}
+
+// Resume today: a pause that already started ends yesterday (so its days stay
+// excused); one that hasn't started yet is simply cancelled.
+async function resumePause(id) {
+  const p = pauses.find(x => x.id === id);
+  if (!p) return;
+  const today = todayStr();
+  try {
+    if (p.start_day >= today) {
+      await api('pauses?id=eq.' + id, { method: 'DELETE' });
+      pauses = pauses.filter(x => x.id !== id);
+    } else {
+      const end_day = shiftIso(today, -1);
+      await api('pauses?id=eq.' + id, { method: 'PATCH', body: JSON.stringify({ end_day }) });
+      p.end_day = end_day;
+    }
+    progCache = null;
+    render(); renderWeek();
+    if (document.getElementById('settingsModal').classList.contains('open')) openSettings();
+    if (document.getElementById('addModal').classList.contains('open') && editingId) renderPauseBox();
+    toast('Resumed');
+  } catch (e) { toast('Resume failed: ' + e.message.slice(0, 80)); }
+}
+
+// Pauses still to come or in effect (finished ones stay in the database as history).
+const livePauses = taskId => pauses.filter(p => (taskId === undefined ? true : (p.task_id || null) === taskId)
+  && (!p.end_day || p.end_day >= todayStr()));
+
+function pauseLine(p) {
+  const now = covers(p, todayStr());
+  return (now ? 'Paused since ' : 'Pauses from ') + fmtIso(p.start_day) + ' · ' + backLabel(p) +
+    (p.note ? ' · ' + esc(p.note) : '');
 }
 
 // strictOnce: on the Week overview a one-time task appears only on its own date.
@@ -636,6 +758,7 @@ function streak(id) {
 function dueOn(t, when, strictOnce) {
   const rec = t.recurrence || 'daily';
   const day = new Date(when); day.setHours(0, 0, 0, 0);
+  if (pausedOn(t, isoOf(day))) return false;
   if (rec === 'daily') return true;
   const anchor = t.anchor_date ? new Date(t.anchor_date + 'T00:00:00') : day;
   const diff = Math.round((day - anchor) / 864e5);
@@ -736,9 +859,30 @@ function render() {
       '</span></div>').join('');
   } else uc.style.display = 'none';
 
+  // Pauses: everything paused (trip) on top, single paused tasks at the bottom
+  const vIso = viewStr();
+  const gp = globalPause(vIso);
+  const pc = document.getElementById('pauseCard');
+  if (gp) {
+    pc.style.display = 'block';
+    document.getElementById('pauseBody').innerHTML = '<div class="pause-row"><span>Everything is paused' +
+      (gp.note ? ' \u00b7 ' + esc(gp.note) : '') + '<span class="sub">Since ' + fmtIso(gp.start_day) + ' \u00b7 ' + backLabel(gp) +
+      '. Nothing counts as missed.</span></span>' +
+      '<button class="pbtn-sm" onclick="resumePause(\'' + gp.id + '\')">Resume now</button></div>';
+  } else pc.style.display = 'none';
+  const pausedNow = gp ? [] : tasks.map(t => [t, taskPause(t.id, vIso)]).filter(x => x[1]);
+  const pdc = document.getElementById('pausedCard');
+  if (pausedNow.length) {
+    pdc.style.display = 'block';
+    document.getElementById('pausedList').innerHTML = pausedNow.map(([t, p]) =>
+      '<div class="pause-row"><span onclick="openTask(\'' + t.id + '\')">' + esc(t.title) +
+      '<span class="sub">' + backLabel(p) + '</span></span>' +
+      '<button class="pbtn-sm" onclick="resumePause(\'' + p.id + '\')">Resume</button></div>').join('');
+  } else pdc.style.display = 'none';
+
   // Check-in
   const cc = document.getElementById('checkinCard');
-  if (checkin) {
+  if (checkin && !pausedOn(checkin, vIso)) {
     cc.style.display = 'block';
     const done = doneToday(checkin.id);
     const body = document.getElementById('checkinBody');
@@ -1005,6 +1149,7 @@ function renderWeek() {
 
   grid.innerHTML = days.map(d => {
     const iso = isoOf(d);
+    const gp = globalPause(iso);
     const dayName = d.toLocaleDateString(undefined, { weekday: 'long' });
     const list = tasks
       .filter(t => t.kind !== 'checkin' && dueOn(t, d, true))
@@ -1014,10 +1159,11 @@ function renderWeek() {
           '<span class="t">' + (fmtRange(t) || '\u2014') + '</span>' +
           '<span class="d"><span class="ttl">' + esc(t.title) + '</span>' + areaChip(t.area) + '</span>' +
           weekMark(t, iso) + '</div>').join('')
-      : '<div class="empty">Nothing planned yet.</div>';
+      : '<div class="empty">' + (gp ? 'Paused' + (gp.note ? ' \u00b7 ' + esc(gp.note) : '') + ' \u2014 nothing due.' : 'Nothing planned yet.') + '</div>';
     return '<div class="day' + (iso === todayStr() ? ' is-today' : '') + '">' +
       '<div class="day-h"><span class="dname">' + dayName +
-        (iso === todayStr() ? '<span class="todaytag">TODAY</span>' : '') + '</span>' +
+        (iso === todayStr() ? '<span class="todaytag">TODAY</span>' : '') +
+        (gp ? '<span class="tag-paused">PAUSED</span>' : '') + '</span>' +
         '<span class="ddate">' + fmtD(d) + '</span></div>' +
       '<div class="blocks">' + rows + '</div>' +
       (iso === yIso ? '<button class="addday fix" onclick="switchTab(\'today\'); setViewDay(-1)">Check off what you missed yesterday &rsaquo;</button>' : '') +
@@ -1315,6 +1461,7 @@ function openAdd() {
   setPickedDays([]);
   document.getElementById('addDate').value = todayStr();
   document.getElementById('deleteTaskBtn').style.display = 'none';
+  document.getElementById('pauseSec').style.display = 'none';
   document.getElementById('addModal').classList.add('open');
 }
 
@@ -1329,6 +1476,7 @@ function openDay(iso) {
   setPickedDays([]);
   document.getElementById('addDate').value = iso;
   document.getElementById('deleteTaskBtn').style.display = 'none';
+  document.getElementById('pauseSec').style.display = 'none';
   document.getElementById('addModal').classList.add('open');
 }
 
@@ -1347,13 +1495,41 @@ function openTask(id) {
   document.getElementById('addWorkout').value = t.workout || '';
   setPickedDays(t.weekdays || []);
   document.getElementById('deleteTaskBtn').style.display = 'block';
+  document.getElementById('pauseSec').style.display = 'block';
+  document.getElementById('pFrom').value = todayStr();
+  document.getElementById('pBack').value = '';
+  renderPauseBox();
   document.getElementById('addModal').classList.add('open');
+}
+
+// The edit sheet's pause section: what's paused now / coming up, with Resume.
+function renderPauseBox() {
+  const list = livePauses(editingId);
+  document.getElementById('pauseNow').innerHTML = list.map(p =>
+    '<div class="pause-row"><span>' + pauseLine(p) + '</span>' +
+    '<button class="pbtn-sm" onclick="resumePause(\'' + p.id + '\')">' +
+      (p.start_day > todayStr() ? 'Cancel' : 'Resume now') + '</button></div>').join('');
+}
+
+async function pauseEditing() {
+  if (!editingId) return;
+  if (await addPause(editingId, 'pFrom', 'pBack')) { closeModal('addModal'); editingId = null; }
+}
+
+async function pauseEverything() {
+  if (!document.getElementById('gBack').value &&
+      !confirm('No first day back, so everything stays paused until you tap Resume. OK?')) return;
+  if (await addPause(null, 'gFrom', 'gBack', 'gNote')) {
+    document.getElementById('gNote').value = '';
+    document.getElementById('gBack').value = '';
+    openSettings();
+  }
 }
 
 async function delEditing() {
   if (!editingId) return;
   const t = tasks.find(x => x.id === editingId);
-  if (!confirm('Delete "' + (t ? t.title : 'this task') + '"? Its history goes too.')) return;
+  if (!confirm('Delete "' + (t ? t.title : 'this task') + '"? All its history goes too.\n\nTo keep the history, cancel and use Pause instead.')) return;
   try {
     await api('tasks?id=eq.' + editingId, { method: 'DELETE' });
     tasks = tasks.filter(x => x.id !== editingId);
@@ -1408,9 +1584,15 @@ function openSettings() {
   document.getElementById('setUrl').value = c.url;
   document.getElementById('setKey').value = c.key;
   document.getElementById('setNtfy').value = c.ntfy;
+  if (!document.getElementById('gFrom').value) document.getElementById('gFrom').value = todayStr();
+  document.getElementById('gPauseNow').innerHTML = livePauses(null).map(p =>
+    '<div class="pause-row"><span>' + pauseLine(p) + '</span>' +
+    '<button class="pbtn-sm" onclick="resumePause(\'' + p.id + '\')">' +
+      (p.start_day > todayStr() ? 'Cancel' : 'Resume now') + '</button></div>').join('');
   document.getElementById('manageList').innerHTML = tasks.length
     ? tasks.map(t => '<div class="manage-item"><span>' + esc(t.title) +
-        ' <span class="muted">(' + (t.kind === 'checkin' ? 'check-in' : t.recurrence === 'weekdays' ? daysLabel(t.weekdays) : (t.recurrence || 'daily')) + ')</span></span>' +
+        ' <span class="muted">(' + (t.kind === 'checkin' ? 'check-in' : t.recurrence === 'weekdays' ? daysLabel(t.weekdays) : (t.recurrence || 'daily')) + ')</span>' +
+        (taskPause(t.id, todayStr()) ? '<span class="tag-paused">PAUSED</span>' : '') + '</span>' +
         '<button class="del" onclick="delTask(\'' + t.id + '\')">&#10005;</button></div>').join('')
     : 'No tasks yet.';
   document.getElementById('settingsModal').classList.add('open');
@@ -1424,7 +1606,7 @@ function saveSettings() {
   closeModal('settingsModal'); load();
 }
 async function delTask(id) {
-  if (!confirm('Delete this task?')) return;
+  if (!confirm('Delete this task and all its history?\n\nTo keep the history, cancel, tap the task and use Pause instead.')) return;
   try {
     await api('tasks?id=eq.' + id, { method: 'DELETE' });
     tasks = tasks.filter(t => t.id !== id);

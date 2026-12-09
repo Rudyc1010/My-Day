@@ -7,6 +7,7 @@ Runs on a schedule (GitHub Actions). Sends ntfy pushes for:
   - a Sunday weekly review (completion counts, skips, screen-time streak, workouts)
   - a monthly workout recap on the 1st (done / short / skipped for last month)
 Understands recurrence: daily, weekdays (certain days), weekly, biweekly, monthly, once.
+Paused tasks (the pauses table) are never due: no nags, and not counted as missed.
 """
 import os
 import calendar
@@ -92,7 +93,27 @@ def push(message, title="My Day", tags="alarm_clock"):
     urllib.request.urlopen(req)
 
 
+PAUSES = []  # rows from the pauses table; task_id None = everything paused
+
+
+def load_pauses():
+    """Empty (nothing paused) until update_12_pauses.sql has run."""
+    try:
+        return sb_get("pauses?select=task_id,start_day,end_day")
+    except urllib.error.HTTPError:
+        return []
+
+
+def paused_on(t, day):
+    iso = day.isoformat()
+    return any((p.get("task_id") is None or p["task_id"] == t["id"])
+               and p["start_day"] <= iso and (p.get("end_day") is None or iso <= p["end_day"])
+               for p in PAUSES)
+
+
 def due_today(t, today):
+    if paused_on(t, today):
+        return False
     rec = t.get("recurrence") or "daily"
     if rec == "daily":
         return True
@@ -162,8 +183,10 @@ def in_window(now, hhmm):
 
 
 def main():
+    global PAUSES
     now = datetime.now(TZ)
     today = now.date()
+    PAUSES = load_pauses()
 
     tasks = sb_get("tasks?active=eq.true")
     due = [t for t in tasks if t.get("kind") != "checkin" and due_today(t, today)]
@@ -253,10 +276,11 @@ def main():
             lines.append(f"{t['title']}: {dn}/{len(due_days)}" + (f" ({sk} skipped)" if sk else ""))
         screen_line = None
         ci = next((t for t in tasks if t.get("kind") == "checkin"), None)
-        if ci:
+        ci_days = [d for d in week if not paused_on(ci, d)] if ci else []
+        if ci_days:
             yes = sum(1 for c in comps_week if c["task_id"] == ci["id"] and c.get("value") == "yes")
             # a bare count, so this one is safe to send either way
-            screen_line = f"Screen-time: under limit {yes}/7 days"
+            screen_line = f"Screen-time: under limit {yes}/{len(ci_days)} days"
         wk = workout_tally(workout_tasks(), week[0], today, today)
         wk_line = None
         if wk["planned"]:
