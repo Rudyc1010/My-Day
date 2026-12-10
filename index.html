@@ -211,6 +211,18 @@
                      font-family:inherit; cursor:pointer; }
   .tag-paused { font-family:"IBM Plex Mono",monospace; font-size:9.5px; font-weight:600; letter-spacing:.07em;
                 padding:2px 6px; border-radius:4px; margin-left:8px; background:#33280F; color:var(--amber); }
+  .tag-paused.soon { background:var(--card3); color:var(--muted); }
+  /* "Paused" group at the bottom of Today: set aside, not hidden */
+  .paused-card { border:1px dashed var(--line); background:transparent; }
+  .paused-card h2 .count { color:var(--amber); }
+  .paused-card .hint { color:var(--muted); font-size:12.5px; margin:-4px 0 4px; }
+  .paused-card .ptitle { flex:1; cursor:pointer; color:var(--muted); }
+  .paused-card .ptitle .nm { color:var(--text); opacity:.7; }
+  /* Week: tasks that would be due that day but are paused */
+  .wpaused { font-size:12.5px; color:var(--muted); padding:6px 2px 2px; }
+  .wpaused span { cursor:pointer; text-decoration:underline dotted; }
+  .manage-sub { font-family:"IBM Plex Mono",monospace; font-size:10.5px; letter-spacing:.08em; color:var(--amber);
+                margin:14px 0 2px; }
 
   /* ---- chrome ---- */
   .fab { position:fixed; bottom:calc(env(safe-area-inset-bottom) + 78px); right:18px;
@@ -349,8 +361,9 @@
     <div id="checkinBody"></div>
   </div>
 
-  <div class="card" id="pausedCard" style="display:none">
-    <h2>Paused tasks</h2>
+  <div class="card paused-card" id="pausedCard" style="display:none">
+    <h2>Paused <span class="count" id="pausedCount"></span></h2>
+    <div class="hint">Set aside for now. History is kept and these days don't count as missed. Tap one to change it.</div>
     <div id="pausedList"></div>
   </div>
 </div>
@@ -755,10 +768,11 @@ function pauseLine(p) {
 
 // strictOnce: on the Week overview a one-time task appears only on its own date.
 // On Today it keeps showing until completed, which is the original nagging behaviour.
-function dueOn(t, when, strictOnce) {
+// ignorePause: "would it be due if it weren't paused" (for the Week's paused line).
+function dueOn(t, when, strictOnce, ignorePause) {
   const rec = t.recurrence || 'daily';
   const day = new Date(when); day.setHours(0, 0, 0, 0);
-  if (pausedOn(t, isoOf(day))) return false;
+  if (!ignorePause && pausedOn(t, isoOf(day))) return false;
   if (rec === 'daily') return true;
   const anchor = t.anchor_date ? new Date(t.anchor_date + 'T00:00:00') : day;
   const diff = Math.round((day - anchor) / 864e5);
@@ -870,14 +884,22 @@ function render() {
       '. Nothing counts as missed.</span></span>' +
       '<button class="pbtn-sm" onclick="resumePause(\'' + gp.id + '\')">Resume now</button></div>';
   } else pc.style.display = 'none';
-  const pausedNow = gp ? [] : tasks.map(t => [t, taskPause(t.id, vIso)]).filter(x => x[1]);
+  // Paused tasks stay visible, grouped in one card at the bottom: first the ones
+  // paused on the day being viewed, then ones with a pause coming up later.
+  const pausedRows = tasks.map(t => {
+    const p = taskPause(t.id, vIso) || livePauses(t.id).find(x => x.start_day > vIso);
+    return p ? [t, p, covers(p, vIso)] : null;
+  }).filter(Boolean).sort((a, b) => (b[2] - a[2]) || (a[1].start_day < b[1].start_day ? -1 : 1));
   const pdc = document.getElementById('pausedCard');
-  if (pausedNow.length) {
+  if (pausedRows.length) {
     pdc.style.display = 'block';
-    document.getElementById('pausedList').innerHTML = pausedNow.map(([t, p]) =>
-      '<div class="pause-row"><span onclick="openTask(\'' + t.id + '\')">' + esc(t.title) +
-      '<span class="sub">' + backLabel(p) + '</span></span>' +
-      '<button class="pbtn-sm" onclick="resumePause(\'' + p.id + '\')">Resume</button></div>').join('');
+    document.getElementById('pausedCount').textContent = '· ' + pausedRows.length;
+    document.getElementById('pausedList').innerHTML = pausedRows.map(([t, p, now]) =>
+      '<div class="pause-row"><span class="ptitle" onclick="openTask(\'' + t.id + '\')"><span class="nm">' + esc(t.title) + '</span>' +
+      (now ? '<span class="tag-paused">PAUSED</span>' : '<span class="tag-paused soon">SOON</span>') +
+      '<span class="sub">' + (now ? 'Since ' : 'Starts ') + fmtIso(p.start_day) + ' · ' + backLabel(p) +
+      (p.note ? ' · ' + esc(p.note) : '') + '</span></span>' +
+      '<button class="pbtn-sm" onclick="resumePause(\'' + p.id + '\')">' + (now ? 'Resume' : 'Cancel') + '</button></div>').join('');
   } else pdc.style.display = 'none';
 
   // Check-in
@@ -1160,12 +1182,17 @@ function renderWeek() {
           '<span class="d"><span class="ttl">' + esc(t.title) + '</span>' + areaChip(t.area) + '</span>' +
           weekMark(t, iso) + '</div>').join('')
       : '<div class="empty">' + (gp ? 'Paused' + (gp.note ? ' \u00b7 ' + esc(gp.note) : '') + ' \u2014 nothing due.' : 'Nothing planned yet.') + '</div>';
+    // Tasks that would be due this day but are paused: one quiet line, not hidden.
+    const setAside = gp ? [] : tasks.filter(t => t.kind !== 'checkin' && pausedOn(t, iso) && dueOn(t, d, true, true));
+    const pausedLine = setAside.length
+      ? '<div class="wpaused">⏸ Paused: ' + setAside.map(t =>
+          '<span onclick="openTask(\'' + t.id + '\')">' + esc(t.title) + '</span>').join(', ') + '</div>' : '';
     return '<div class="day' + (iso === todayStr() ? ' is-today' : '') + '">' +
       '<div class="day-h"><span class="dname">' + dayName +
         (iso === todayStr() ? '<span class="todaytag">TODAY</span>' : '') +
         (gp ? '<span class="tag-paused">PAUSED</span>' : '') + '</span>' +
         '<span class="ddate">' + fmtD(d) + '</span></div>' +
-      '<div class="blocks">' + rows + '</div>' +
+      '<div class="blocks">' + rows + pausedLine + '</div>' +
       (iso === yIso ? '<button class="addday fix" onclick="switchTab(\'today\'); setViewDay(-1)">Check off what you missed yesterday &rsaquo;</button>' : '') +
       '<button class="addday" onclick="openDay(\'' + iso + '\')">+ Add to ' + dayName + '</button>' +
       '</div>';
@@ -1589,11 +1616,15 @@ function openSettings() {
     '<div class="pause-row"><span>' + pauseLine(p) + '</span>' +
     '<button class="pbtn-sm" onclick="resumePause(\'' + p.id + '\')">' +
       (p.start_day > todayStr() ? 'Cancel' : 'Resume now') + '</button></div>').join('');
-  document.getElementById('manageList').innerHTML = tasks.length
-    ? tasks.map(t => '<div class="manage-item"><span>' + esc(t.title) +
+  // Paused tasks (now or coming up) are grouped under their own heading at the bottom.
+  const isPausedT = t => livePauses(t.id).length > 0;
+  const manageRow = t => '<div class="manage-item"><span>' + esc(t.title) +
         ' <span class="muted">(' + (t.kind === 'checkin' ? 'check-in' : t.recurrence === 'weekdays' ? daysLabel(t.weekdays) : (t.recurrence || 'daily')) + ')</span>' +
-        (taskPause(t.id, todayStr()) ? '<span class="tag-paused">PAUSED</span>' : '') + '</span>' +
-        '<button class="del" onclick="delTask(\'' + t.id + '\')">&#10005;</button></div>').join('')
+        (taskPause(t.id, todayStr()) ? '<span class="tag-paused">PAUSED</span>' : isPausedT(t) ? '<span class="tag-paused soon">SOON</span>' : '') + '</span>' +
+        '<button class="del" onclick="delTask(\'' + t.id + '\')">&#10005;</button></div>';
+  const activeT = tasks.filter(t => !isPausedT(t)), pausedT = tasks.filter(isPausedT);
+  document.getElementById('manageList').innerHTML = tasks.length
+    ? activeT.map(manageRow).join('') + (pausedT.length ? '<div class="manage-sub">PAUSED</div>' + pausedT.map(manageRow).join('') : '')
     : 'No tasks yet.';
   document.getElementById('settingsModal').classList.add('open');
 }
